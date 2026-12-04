@@ -24,9 +24,12 @@ pub fn gpu_fmt(ty: GgmlType) -> u32 {
     match ty {
         GgmlType::F32 | GgmlType::F16 => fmt::F32,
         // Host-dequantized into F32 words by `repack`; no dedicated GPU kernel.
-        GgmlType::Q5_1 | GgmlType::Nvfp4 | GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq4Nl => {
-            fmt::F32
-        }
+        GgmlType::Q4_0
+        | GgmlType::Q5_1
+        | GgmlType::Nvfp4
+        | GgmlType::Iq2Xxs
+        | GgmlType::Iq2Xs
+        | GgmlType::Iq4Nl => fmt::F32,
         GgmlType::Q8_0 => fmt::Q8_0,
         GgmlType::Mxfp4 => fmt::MXFP4,
         GgmlType::Q5K => fmt::Q5K,
@@ -74,7 +77,6 @@ pub mod fmt {
     pub const IQ3S: u32 = 8;
     pub const IQ2S: u32 = 9;
     pub const IQ3XXS: u32 = 10;
-
     /// u32 words of w0 per 32-element block (K-quants: per 256-element superblock).
     pub fn w0_words(f: u32, numel: usize) -> usize {
         match f {
@@ -123,7 +125,12 @@ pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
     let mut w1 = vec![0u32; fmt::w1_words(f, numel)];
     match ty {
         GgmlType::F32 | GgmlType::Q5K => copy_words(&mut w0, src),
-        GgmlType::Q5_1 | GgmlType::Nvfp4 | GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq4Nl => {
+        GgmlType::Q4_0
+        | GgmlType::Q5_1
+        | GgmlType::Nvfp4
+        | GgmlType::Iq2Xxs
+        | GgmlType::Iq2Xs
+        | GgmlType::Iq4Nl => {
             // Rare in practice (14 tensors in Inkling-2 APEX Balanced): dequantize on the
             // host and reuse the F32 GPU path instead of adding a dedicated kernel.
             let mut f = vec![0f32; numel];
