@@ -1,0 +1,1916 @@
+//! Hy4-flash CPU forward, transcribed from llama.cpp `hy-v4-flash.cpp` @ 15fcfc735.
+//!
+//! # Numerics
+//!
+//! Each token is decoded on its own, with the arithmetic llama.cpp applies to a
+//! single-token decode on aarch64 (DotProd + i8mm, weight repacking enabled)
+//! reproduced bit for bit: the same activation quantization and kernel reduction
+//! orders, libm for the transcendental functions ggml calls, and ggml's own
+//! polynomial `expf` where it uses that instead. Decoding the same tokens one at
+//! a time, every tensor both sides expose by name and every KV cell compared
+//! equal with that oracle along two greedy paths, and the ten single-decode
+//! chains of the `hy4-parity` harness (`golden-single-decode.txt`) match.
+//!
+//! Not covered by that claim:
+//! - multi-token batches: llama.cpp runs them through gemm kernels whose
+//!   rounding differs, so a prompt decoded in one batch can pick another
+//!   near-tie token than the same prompt decoded token by token;
+//! - other targets (x86_64, builds without repacking) and other libms. The code
+//!   is correct there, but only the configuration above is verified bit for bit;
+//! - 512 or more cached keys against a multi-threaded oracle, whose flash
+//!   kernel then splits the key range per thread. This implementation does not
+//!   depend on `--cpu-threads`.
+//!
+//! # Environment knobs
+//!
+//! All off by default.
+//! - `HY4_NO_Q8DOT`: dequantize-then-f32-dot for Q8_0 rows instead of the
+//!   quantized dots (an A/B aid, not oracle-exact).
+//! - `HY4_NO_MV_MANY`: one Rayon dispatch per projection instead of batching
+//!   compatible ones.
+//! - `HY4_PREFILL_BATCH=1` (`HY4_PREFILL_BATCH_SIZE` tokens per batch): batched
+//!   prompt prefill through [`forward_prompt_batch`]; not verified bit for bit.
+//! - `HY4_USE_INDEXER`: the pooled indexer instead of all causal cells; not
+//!   verified bit for bit.
+//! - `HY4_DUMP=<dir>`: text dumps of named tensors (one f32 per line) for the
+//!   token at `HY4_DUMP_POS`, or every token when unset. Layer 0 only unless
+//!   `HY4_DUMP_ALL` is set. `HY4_DUMP_KV_CELLS` adds the KV cache,
+//!   `HY4_MOE_DUMP_LAYER=<n>` the MoE intermediates of one layer.
+//!
+//! # Deliberate approximations
+//! - The indexer's top-2048 selection is replaced by all causal MLA cells (valid
+//!   while the prompt is shorter than ~2048 cells, where top-k covers them all).
+//! - M-RoPE text inputs use one position plane, i.e. plain RoPE on the tail 64 dims.
+
+use crate::cpu_moe::{QuantX, dot_q8};
+use crate::hy4::Config;
+use crate::quant::{GgmlType, dequant};
+use anyhow::{Result, ensure};
+use model_loader::{Gguf, TensorInfo};
+use rayon::prelude::*;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Current forward position, used by HY4_DUMP_POS to isolate one prompt token.
+static DUMP_POS: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Selected layer for per-layer numeric dumps.
+static DUMP_LAYER: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Route Q8_0 rows through ggml's quantized dots. `HY4_NO_Q8DOT` swaps in a
+/// dequantize-then-f32-dot path for A/B checks (not oracle-exact).
+pub(crate) fn q8dot_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HY4_NO_Q8DOT").is_none())
+}
+
+/// Batch compatible projections into one Rayon dispatch. Default ON; `HY4_NO_MV_MANY`
+/// restores the original one-dispatch-per-tensor path for A/B checks.
+fn mv_many_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HY4_NO_MV_MANY").is_none())
+}
+
+/// Batched prompt prefill. Off by default: `forward` is used verbatim. With
+/// `HY4_PREFILL_BATCH=1`, main.rs feeds prompt tokens through `forward_prompt_batch`,
+/// which batches the two dominant serial head projections (q_nope @ wk_b and the MLA
+/// value decompression @ wv_b) across B tokens and all heads/rows in one Rayon dispatch.
+/// The KV-cache, iHC/Engram recurrence, attention and MoE stay sequential and unchanged.
+pub fn prefill_batch_enabled() -> bool {
+    std::env::var_os("HY4_PREFILL_BATCH").is_some_and(|v| v == "1")
+}
+
+/// Tokens per prefill batch (clamped to a sane range).
+fn prefill_batch_size() -> usize {
+    std::env::var("HY4_PREFILL_BATCH_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(1, 64)
+}
+
+pub struct State {
+    /// MLA K rows [576] per layer, oldest first.
+    pub kv: Vec<Vec<Vec<f32>>>,
+    pub pos: usize,
+    pub prev_token: u32,
+    /// Token history (oldest first) for the Engram n-gram hash.
+    pub tokens: Vec<u32>,
+    /// Indexer LID rows [iv(128), ig(128)] per sparse layer, cell order.
+    pub lid: Vec<Vec<Vec<f32>>>,
+}
+
+impl State {
+    pub fn new(cfg: &Config) -> Self {
+        Self {
+            kv: vec![Vec::new(); cfg.n_layers - cfg.nextn_layers],
+            pos: 0,
+            prev_token: 0,
+            tokens: Vec::new(),
+            lid: vec![Vec::new(); cfg.n_layers - cfg.nextn_layers],
+        }
+    }
+}
+
+pub struct Model<'a> {
+    g: &'a Gguf,
+    pub cfg: Config,
+    shard2: Option<std::path::PathBuf>,
+}
+
+/// Dump directory from `HY4_DUMP`; `None` means every dump is a no-op.
+fn dump_dir() -> Option<&'static str> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var("HY4_DUMP").ok())
+        .as_deref()
+}
+
+/// Whether the per-layer tensors of layer `il` are dumped: every layer with
+/// `HY4_DUMP_ALL`, otherwise layer 0 only.
+pub(crate) fn dump_layer(il: usize) -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    dump_dir().is_some()
+        && (il == 0 || *ALL.get_or_init(|| std::env::var_os("HY4_DUMP_ALL").is_some()))
+}
+
+/// Write `data` as text, one f32 per line, to
+/// `$HY4_DUMP/rust_s0_<name>[_l<layer>].bin`. With `HY4_DUMP_POS` set, only the
+/// token at that position is written.
+pub(crate) fn dump(name: &str, data: &[f32]) {
+    let Some(dir) = dump_dir() else {
+        return;
+    };
+    if let Ok(pos) = std::env::var("HY4_DUMP_POS") {
+        let cur = DUMP_POS.load(Ordering::Relaxed);
+        if pos.parse::<usize>().is_ok_and(|p| p != cur) {
+            return;
+        }
+    }
+    let cur_layer = DUMP_LAYER.load(Ordering::Relaxed);
+    let layer = (cur_layer != usize::MAX)
+        .then(|| format!("_l{cur_layer}"))
+        .unwrap_or_default();
+    let path = format!("{dir}/rust_s0_{name}{layer}.bin");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::File::create(&path) {
+        for &v in data {
+            writeln!(f, "{v}").ok();
+        }
+    }
+}
+fn f32_vec(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let (t, raw) = tensor(g, name)?;
+    ensure!(
+        t.ty == GgmlType::F32,
+        "{name}: expected F32, got {:?}",
+        t.ty
+    );
+    Ok(bytemuck::cast_slice::<u8, f32>(raw).to_vec())
+}
+
+fn tensor<'a>(g: &'a Gguf, name: &str) -> Result<(&'a TensorInfo, &'a [u8])> {
+    let t = g.tensor(name)?;
+    Ok((t, g.bytes(t)))
+}
+
+/// Matvec: `out[r] = sum_j w[r,j] * x[j]`.
+///
+/// Q8_0 rows go through `dot_q8` with per-32 quantized activations, so the dequantized
+/// scratch row disappears and the optimized backends can fuse the dot. Every other
+/// format keeps the exact dequantize-then-f32-dot path.
+fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
+    ensure_dims(t, x.len());
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
+    if t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0 {
+        let qx = QuantX::from_f32(x);
+        (0..rows)
+            .into_par_iter()
+            .map(|r| dot_q8(t.ty, &raw[r * rb..(r + 1) * rb], &qx, x))
+            .collect()
+    } else {
+        (0..rows)
+            .into_par_iter()
+            .map_init(
+                || vec![0.0f32; cols],
+                |scratch, r| {
+                    let row = &raw[r * rb..(r + 1) * rb];
+                    if t.ty == GgmlType::F32 {
+                        return crate::cpu_moe::dot_scalar(t.ty, row, x);
+                    }
+                    dequant(t.ty, row, scratch).expect("hy4: row length");
+                    scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                },
+            )
+            .collect()
+    }
+}
+
+/// Per-tensor plan for `matvec_many`: row geometry plus the optional Q8_0 activation
+/// quantization. Reproduces `matvec`'s per-row math exactly.
+struct MatvecPlan {
+    cols: usize,
+    rows: usize,
+    rb: usize,
+    qx: Option<QuantX>,
+}
+
+/// Matvec several tensors in ONE Rayon dispatch over (tensor, row), then split the
+/// concatenated output back into per-tensor vectors. `xs[i]` belongs to `weights[i]`;
+/// callers pass the same slice repeatedly for projections sharing an activation.
+///
+/// Each row uses the same dequant/dot and element order as `matvec`, so results are
+/// bit-identical to issuing separate dispatches.
+fn matvec_many(weights: &[(&TensorInfo, &[u8])], xs: &[&[f32]]) -> Vec<Vec<f32>> {
+    assert_eq!(
+        weights.len(),
+        xs.len(),
+        "matvec_many: weights/xs length mismatch"
+    );
+    let mut plans = Vec::with_capacity(weights.len());
+    let mut starts = Vec::with_capacity(weights.len() + 1);
+    starts.push(0usize);
+    for (&(t, _), &x) in weights.iter().zip(xs) {
+        ensure_dims(t, x.len());
+        let cols = t.dims[0] as usize;
+        plans.push(MatvecPlan {
+            cols,
+            rows: t.dims[1] as usize,
+            rb: t.ty.row_bytes(cols).expect("hy4: row_bytes"),
+            qx: (t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0)
+                .then(|| QuantX::from_f32(x)),
+        });
+        starts.push(starts.last().copied().unwrap() + plans.last().unwrap().rows);
+    }
+    let total = *starts.last().unwrap();
+    let scratch_cols = plans.iter().map(|p| p.cols).max().unwrap_or(0);
+    // Write into a preallocated flat output instead of collecting: one Rayon dispatch,
+    // one output allocation, no per-row intermediate Vec.
+    let mut values = vec![0.0f32; total];
+    values.par_iter_mut().enumerate().for_each_init(
+        || vec![0.0f32; scratch_cols],
+        |scratch, (idx, dst)| {
+            let ti = starts.partition_point(|&s| s <= idx) - 1;
+            let r = idx - starts[ti];
+            let plan = &plans[ti];
+            let (t, raw) = weights[ti];
+            let row = &raw[r * plan.rb..(r + 1) * plan.rb];
+            let x = xs[ti];
+            *dst = match &plan.qx {
+                Some(qx) => dot_q8(t.ty, row, qx, x),
+                None => {
+                    let scratch = &mut scratch[..plan.cols];
+                    dequant(t.ty, row, scratch).expect("hy4: row length");
+                    scratch.iter().zip(x).map(|(a, b)| a * b).sum()
+                }
+            };
+        },
+    );
+    (0..weights.len())
+        .map(|i| values[starts[i]..starts[i + 1]].to_vec())
+        .collect()
+}
+
+/// K-quant expert row against a Q8_K-quantized activation, using the
+/// repacked-gemv arithmetic the oracle runs on this class of CPU. `None` when
+/// the type or the activation length is not handled.
+fn kquant_row(ty: GgmlType, row: &[u8], q8s: &[crate::q8k::Q8K]) -> Option<f32> {
+    match ty {
+        GgmlType::Q4K => Some(crate::q8k::dot_q4_k_q8_k_repack_blocks(row, q8s).ok()?),
+        GgmlType::Q6K => Some(crate::q8k::dot_q6_k_q8_k_repack_blocks(row, q8s).ok()?),
+        _ => None,
+    }
+}
+
+/// Assert that the weight takes `cols` inputs.
+fn ensure_dims(t: &TensorInfo, cols: usize) {
+    assert_eq!(t.dims[0] as usize, cols, "{}: cols mismatch", t.name);
+}
+
+/// Compute one matvec per expert in a SINGLE Rayon dispatch over (expert, row).
+fn experts_matvec(t: &TensorInfo, raw: &[u8], experts: &[usize], xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
+    let per = rows * rb;
+    let kquant = matches!(t.ty, GgmlType::Q4K | GgmlType::Q6K) && cols % 256 == 0;
+    let q8s: Vec<Vec<crate::q8k::Q8K>> = if kquant {
+        xs.iter()
+            .map(|x| crate::q8k::quantize_q8_k_blocks(x).expect("hy4: 256-aligned activation"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let values: Vec<f32> = (0..experts.len() * rows)
+        .into_par_iter()
+        .map_init(
+            || vec![0.0f32; cols],
+            |scratch, idx| {
+                let ei = idx / rows;
+                let r = idx % rows;
+                let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
+                let row = &base[r * rb..(r + 1) * rb];
+                if kquant {
+                    if let Some(v) = kquant_row(t.ty, row, &q8s[ei]) {
+                        return v;
+                    }
+                }
+                dequant(t.ty, row, scratch).expect("hy4: row length");
+                scratch.iter().zip(&xs[ei]).map(|(a, b)| a * b).sum()
+            },
+        )
+        .collect();
+    (0..experts.len())
+        .map(|ei| values[ei * rows..(ei + 1) * rows].to_vec())
+        .collect()
+}
+
+/// Compute two expert projections sharing one activation in a SINGLE Rayon dispatch
+/// over (tensor, expert, row). Row order and per-row math match two consecutive
+/// `experts_matvec` calls exactly, so down/routed_up stay untouched.
+fn experts_matvec_pair(
+    ta: &TensorInfo,
+    ra: &[u8],
+    tb: &TensorInfo,
+    rb: &[u8],
+    experts: &[usize],
+    x: &[f32],
+) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    ensure_dims(ta, x.len());
+    ensure_dims(tb, x.len());
+    let cols = ta.dims[0] as usize;
+    let rows_a = ta.dims[1] as usize;
+    let rows_b = tb.dims[1] as usize;
+    let ra_bytes = ta.ty.row_bytes(cols).expect("hy4: row_bytes");
+    let rb_bytes = tb.ty.row_bytes(cols).expect("hy4: row_bytes");
+    let per_a = rows_a * ra_bytes;
+    let per_b = rows_b * rb_bytes;
+    let split = experts.len() * rows_a;
+    let q8s: Option<Vec<crate::q8k::Q8K>> = (cols % 256 == 0
+        && matches!(ta.ty, GgmlType::Q4K | GgmlType::Q6K)
+        && matches!(tb.ty, GgmlType::Q4K | GgmlType::Q6K))
+    .then(|| crate::q8k::quantize_q8_k_blocks(x).expect("hy4: 256-aligned activation"));
+    let mut values = vec![0.0f32; split + experts.len() * rows_b];
+    values.par_iter_mut().enumerate().for_each_init(
+        || vec![0.0f32; cols],
+        |scratch, (idx, dst)| {
+            let (first, local) = if idx < split {
+                (true, idx)
+            } else {
+                (false, idx - split)
+            };
+            let (t, raw, row_bytes, rows, per) = if first {
+                (ta, ra, ra_bytes, rows_a, per_a)
+            } else {
+                (tb, rb, rb_bytes, rows_b, per_b)
+            };
+            let ei = local / rows;
+            let r = local % rows;
+            let base = &raw[experts[ei] * per..(experts[ei] + 1) * per];
+            let row = &base[r * row_bytes..(r + 1) * row_bytes];
+            if let Some(q8s) = &q8s {
+                if let Some(v) = kquant_row(t.ty, row, q8s) {
+                    *dst = v;
+                    return;
+                }
+            }
+            dequant(t.ty, row, scratch).expect("hy4: row length");
+            *dst = scratch.iter().zip(x).map(|(a, b)| a * b).sum();
+        },
+    );
+    let a = (0..experts.len())
+        .map(|ei| values[ei * rows_a..(ei + 1) * rows_a].to_vec())
+        .collect();
+    let b = (0..experts.len())
+        .map(|ei| values[split + ei * rows_b..split + (ei + 1) * rows_b].to_vec())
+        .collect();
+    (a, b)
+}
+
+/// Batched head-slice matvec over a 3-D `[cols, rows, heads]` weight.
+///
+/// `inputs[i]` is one token's head-major activation `[heads * cols]`; the result is the
+/// same-shaped concatenation of `heads` matvecs against `W[.., .., h]`. With prefill
+/// batching enabled every (token, head, row) is one Rayon dispatch; otherwise the
+/// original serial token/head/row loops are used. Both paths use the exact same per-row
+/// dequant/dot and element order, so predictions are bit-identical.
+fn heads_matvec_many(
+    t: &TensorInfo,
+    raw: &[u8],
+    heads: usize,
+    inputs: &[Vec<f32>],
+) -> Vec<Vec<f32>> {
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    for x in inputs {
+        assert_eq!(
+            x.len(),
+            heads * cols,
+            "{}: head activation mismatch",
+            t.name
+        );
+    }
+    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
+    let per = raw.len() / heads;
+    let mut out = vec![vec![0.0f32; heads * rows]; inputs.len()];
+    if !prefill_batch_enabled() {
+        for (o, x) in out.iter_mut().zip(inputs) {
+            for h in 0..heads {
+                let base = &raw[h * per..(h + 1) * per];
+                let xh = &x[h * cols..(h + 1) * cols];
+                let qx = QuantX::from_f32(xh);
+                let mut scratch = vec![0.0f32; cols];
+                for r in 0..rows {
+                    let row = &base[r * rb..(r + 1) * rb];
+                    o[h * rows + r] = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
+                        crate::cpu_moe::dot_q8_3d(t.ty, row, &qx, xh)
+                    } else {
+                        dequant(t.ty, row, &mut scratch).expect("hy4: row length");
+                        scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
+                    };
+                }
+            }
+        }
+        return out;
+    }
+    // Quantize each (token, head) activation once, then flatten the whole batch into a
+    // single Rayon dispatch over (token, head, row).
+    let qxs: Vec<QuantX> = inputs
+        .iter()
+        .flat_map(|x| {
+            (0..heads)
+                .map(|h| QuantX::from_f32(&x[h * cols..(h + 1) * cols]))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut flat = vec![0.0f32; inputs.len() * heads * rows];
+    flat.par_iter_mut().enumerate().for_each_init(
+        || vec![0.0f32; cols],
+        |scratch, (idx, dst)| {
+            let r = idx % rows;
+            let h = (idx / rows) % heads;
+            let ti = idx / (heads * rows);
+            let base = &raw[h * per..(h + 1) * per];
+            let xh = &inputs[ti][h * cols..(h + 1) * cols];
+            let row = &base[r * rb..(r + 1) * rb];
+            *dst = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
+                crate::cpu_moe::dot_q8_3d(t.ty, row, &qxs[ti * heads + h], xh)
+            } else {
+                dequant(t.ty, row, scratch).expect("hy4: row length");
+                scratch.iter().zip(xh).map(|(a, b)| a * b).sum()
+            };
+        },
+    );
+    for (ti, o) in out.iter_mut().enumerate() {
+        o.copy_from_slice(&flat[ti * heads * rows..(ti + 1) * heads * rows]);
+    }
+    out
+}
+
+/// C library `expf`, bit-identical to ggml's `expf`. Rust's `f32::exp` uses its own
+/// implementation and differs in the last ulp.
+pub(crate) fn expf(x: f32) -> f32 {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn expf(x: f32) -> f32;
+        }
+        // SAFETY: libm expf is a pure function.
+        unsafe { expf(x) }
+    }
+    #[cfg(not(unix))]
+    {
+        x.exp()
+    }
+}
+
+/// C library `powf`, matching ggml's RoPE theta scale bit for bit (Rust's
+/// `f32::powf` uses its own implementation).
+pub(crate) fn powf(x: f32, y: f32) -> f32 {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn powf(x: f32, y: f32) -> f32;
+        }
+        // SAFETY: libm powf is a pure function.
+        unsafe { powf(x, y) }
+    }
+    #[cfg(not(unix))]
+    {
+        x.powf(y)
+    }
+}
+
+/// ggml's vectorized `expf` (`ggml_v_expf`, the "arm limited optimized routine"
+/// behind its NEON SiLU kernel): an f32 polynomial with fused multiply-adds. It
+/// differs from libm `expf` in the last ulp on roughly half of all inputs, so
+/// anything that goes through `ggml_swiglu_split` (the dense and shared-expert
+/// FFNs) needs this arithmetic rather than `expf`.
+fn ggml_v_expf(x: f32) -> f32 {
+    const R: f32 = 12582912.0; // 0x1.8p23
+    const LOG2E: f32 = f32::from_bits(0x3fb8_aa3b);
+    const LN2_HI: f32 = f32::from_bits(0x3f31_7200);
+    const LN2_LO: f32 = f32::from_bits(0x35bf_be8e);
+    const C0: f32 = f32::from_bits(0x3f7f_fff6);
+    const C1: f32 = f32::from_bits(0x3eff_fedb);
+    const C2: f32 = f32::from_bits(0x3e2a_af33);
+    const C3: f32 = f32::from_bits(0x3d2b_9f17);
+    const C4: f32 = f32::from_bits(0x3c07_2010);
+
+    let z = x.mul_add(LOG2E, R);
+    let n = z - R;
+    let b = (-n).mul_add(LN2_HI, x);
+    let b = (-n).mul_add(LN2_LO, b);
+    // 2^n through the exponent field: low 9 bits of `z`'s mantissa become the
+    // biased exponent once added to the bits of 1.0.
+    let e = z.to_bits() << 23;
+    let k = f32::from_bits(e.wrapping_add(1.0f32.to_bits()));
+    let u = b * b;
+    let p1 = C2.mul_add(b, C1);
+    let p2 = C4.mul_add(b, C3);
+    let big = p2.mul_add(u, p1);
+    let j = big.mul_add(u, C0 * b);
+    if n.abs() <= 126.0 {
+        return k.mul_add(j, k);
+    }
+    // Wide-exponent path: scale by 2^(+-126) to stay in range.
+    let d = if n <= 0.0 { 0x8200_0000u32 } else { 0 };
+    let s1 = f32::from_bits(d.wrapping_add(0x7f00_0000));
+    let s2 = f32::from_bits(e.wrapping_sub(d));
+    if n.abs() > 192.0 {
+        s1 * s1
+    } else {
+        s2.mul_add(s2, j) * s1
+    }
+}
+
+/// `ggml_vec_swiglu_f32`: groups of four go through the vector SiLU (polynomial
+/// `expf`, then a division), a scalar tail through libm `expf`.
+fn swiglu_split(gate: &[f32], up: &[f32]) -> Vec<f32> {
+    let n = gate.len();
+    debug_assert_eq!(n, up.len());
+    let mut out = vec![0.0f32; n];
+    let tail = n & !3;
+    for i in 0..tail {
+        out[i] = gate[i] / (1.0 + ggml_v_expf(-gate[i])) * up[i];
+    }
+    for i in tail..n {
+        out[i] = gate[i] / (1.0 + expf(-gate[i])) * up[i];
+    }
+    out
+}
+
+/// C library `cosf`/`sinf`, matching ggml's RoPE bit for bit (unlike Rust's).
+pub(crate) fn cos_sin_f32(x: f32) -> (f32, f32) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn cosf(x: f32) -> f32;
+            fn sinf(x: f32) -> f32;
+        }
+        // SAFETY: libm cosf/sinf are pure functions.
+        unsafe { (cosf(x), sinf(x)) }
+    }
+    #[cfg(not(unix))]
+    {
+        (x.cos(), x.sin())
+    }
+}
+
+/// The oracle's KV cache stores cells as f16, so attention sees f16-rounded K/V.
+fn kv_cell(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect()
+}
+
+/// Reduction order of ggml's NEON `ggml_vec_dot_f32`: four `float32x4`
+/// accumulators over 16-element blocks with fused multiply-add, a pairwise
+/// lane reduction, then a scalar tail.
+fn dot_f32_ggml_n(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
+    let np = n & !15;
+    let mut acc = [[0.0f32; 4]; 4];
+    for i in (0..np).step_by(16) {
+        for j in 0..4 {
+            for l in 0..4 {
+                let k = i + 4 * j + l;
+                acc[j][l] = a[k].mul_add(b[k], acc[j][l]);
+            }
+        }
+    }
+    for j in 0..2 {
+        for l in 0..4 {
+            acc[j][l] += acc[j + 2][l];
+        }
+    }
+    for l in 0..4 {
+        acc[0][l] += acc[1][l];
+    }
+    // vaddvq_f32: pairwise within the vector, i.e. (v0+v1) + (v2+v3).
+    let mut sum = (acc[0][0] + acc[0][1]) + (acc[0][2] + acc[0][3]);
+    for k in np..n {
+        sum += a[k] * b[k];
+    }
+    sum
+}
+
+/// ggml `ggml_vec_dot_f16_f32` on NEON for two logical vectors handed over as
+/// pairs of slices: the f16 side is widened to f32 and the dot is evaluated in
+/// 64-element chunks, each reduced to one f32 and summed in a double accumulator.
+fn dot_f16_f32_ggml<'a>(pairs: impl Iterator<Item = (&'a f32, &'a f32)>) -> f32 {
+    let mut pairs = pairs;
+    let (mut a, mut b) = ([0.0f32; 64], [0.0f32; 64]);
+    let mut sumf = 0.0f64;
+    loop {
+        let mut n = 0usize;
+        for i in 0..64 {
+            match pairs.next() {
+                Some((&x, &y)) => {
+                    a[i] = x;
+                    b[i] = y;
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        sumf += f64::from(dot_f32_ggml_n(&a[..n], &b[..n]));
+    }
+    sumf as f32
+}
+
+/// One attention head for one query token, the way ggml's CPU flash-attention
+/// kernel computes it: an online softmax over the cached cells in index order
+/// with the sink folded into the denominator.
+///
+/// `scores` holds the scaled query·key logits and `values` the first `vdim`
+/// elements of each cache cell. A logit above the running maximum rescales the
+/// value accumulator. The value update is a fused multiply-add, and so is the
+/// running sum inside the key loop, while the sink's copy of the sum is a plain
+/// multiply-add: that is how the oracle's compiler left the two, and swapping
+/// either moves nearly every output by an ulp.
+fn flash_attention<'a>(
+    scores: &[f32],
+    values: impl Iterator<Item = &'a [f32]>,
+    vdim: usize,
+    sink: f32,
+) -> Vec<f32> {
+    let mut vkq = vec![0.0f32; vdim];
+    let mut m = f32::NEG_INFINITY;
+    let mut total = 0.0f32;
+    for (&s, value) in scores.iter().zip(values) {
+        let mut ms = 1.0f32;
+        let mut vs = 1.0f32;
+        if s > m {
+            let mold = m;
+            m = s;
+            ms = expf(mold - m);
+            for v in &mut vkq {
+                *v *= ms;
+            }
+        } else {
+            vs = expf(s - m);
+        }
+        for (v, &kv) in vkq.iter_mut().zip(value) {
+            *v = kv.mul_add(vs, *v);
+        }
+        total = total.mul_add(ms, vs);
+    }
+    let mut ms = 1.0f32;
+    let mut vs = 1.0f32;
+    if sink > m {
+        ms = expf(m - sink);
+        for v in &mut vkq {
+            *v *= ms;
+        }
+    } else {
+        vs = expf(sink - m);
+    }
+    total = total * ms + vs;
+    let inv = 1.0f32 / total;
+    vkq.iter().map(|v| v * inv).collect()
+}
+fn mv(g: &Gguf, name: &str, x: &[f32]) -> Result<Vec<f32>> {
+    let (t, raw) = tensor(g, name)?;
+    Ok(matvec(t, raw, x))
+}
+
+/// Reciprocal RMS of `x` as ggml's `rms_norm_f32` computes it: the f32 squares
+/// are accumulated in `ggml_float` (double), the mean is narrowed to f32, then
+/// `1 / sqrtf(mean + eps)`.
+pub(crate) fn rms_scale(x: &[f32], eps: f32) -> f32 {
+    let sum: f64 = x.iter().fold(0.0f64, |s, &v| s + f64::from(v * v));
+    let mean = (sum / x.len() as f64) as f32;
+    1.0f32 / (mean + eps).sqrt()
+}
+
+fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let scale = rms_scale(x, eps);
+    x.iter().zip(w).map(|(&v, &s)| v * scale * s).collect()
+}
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + expf(-x))
+}
+
+fn rope_tail(v: &mut [f32], dim: usize, pos: usize, base: f64) {
+    // ggml builds the angle in f32: `theta_scale = powf(freq_base, -2.0f/n_dims)`,
+    // then `theta *= theta_scale` once per pair, with `cosf`/`sinf`.
+    let theta_scale = powf(base as f32, -2.0f32 / dim as f32);
+    let mut theta = pos as f32;
+    let n = v.len();
+    let start = n - dim;
+    for i in 0..dim / 2 {
+        let (c, s) = cos_sin_f32(theta);
+        let a = v[start + 2 * i];
+        let b = v[start + 2 * i + 1];
+        // The oracle is compiled with FMA contraction (clang's default), so each
+        // rotation is one rounded product plus one fused multiply-add.
+        v[start + 2 * i] = (-b).mul_add(s, a * c);
+        v[start + 2 * i + 1] = a.mul_add(s, b * c);
+        theta *= theta_scale;
+    }
+}
+
+/// iHC gate affine from llama.cpp `build_hc_pre` (hy-v4-flash.cpp:558-575).
+/// The pre half gets `hc_eps` after the sigmoid; the post half is scaled by
+/// `hc_magnitude` first and then gets the same additive epsilon.
+fn hc_gates(
+    mixes: &[f32],
+    base: &[f32],
+    scale: &[f32],
+    hc: usize,
+    eps: f32,
+    magnitude: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut pre = vec![0.0; hc];
+    let mut post = vec![0.0; hc];
+    for i in 0..hc {
+        pre[i] = sigmoid(mixes[i] * scale[0] + base[i]) + eps;
+        post[i] = magnitude * sigmoid(mixes[hc + i] * scale[1] + base[hc + i]) + eps;
+    }
+    (pre, post)
+}
+
+fn hc_pre(g: &Gguf, b: &str, x: &[f32], cfg: &Config) -> Result<(Vec<f32>, Vec<f32>)> {
+    let hc = cfg.hc_count;
+    let mut flat = Vec::with_capacity(x.len() * hc);
+    for s in 0..hc {
+        flat.extend_from_slice(&x[s * cfg.hidden..(s + 1) * cfg.hidden]);
+    }
+    let normed = rms_norm(&flat, &vec![1.0; flat.len()], cfg.eps);
+    let mixes = mv(g, &format!("{b}hc_attn_fn.weight"), &normed)?;
+    let base = f32_vec(g, &format!("{b}hc_attn_base.weight"))?;
+    let scale = f32_vec(g, &format!("{b}hc_attn_scale.weight"))?;
+    Ok(hc_gates(
+        &mixes,
+        &base,
+        &scale,
+        hc,
+        cfg.hc_eps,
+        cfg.hc_magnitude,
+    ))
+}
+
+fn hc_ffn(g: &Gguf, b: &str, streams: &[f32], cfg: &Config) -> Result<(Vec<f32>, Vec<f32>)> {
+    let hc = cfg.hc_count;
+    let mut flat = Vec::with_capacity(cfg.hidden * hc);
+    for s in 0..hc {
+        flat.extend_from_slice(&streams[s * cfg.hidden..(s + 1) * cfg.hidden]);
+    }
+    let normed = rms_norm(&flat, &vec![1.0; flat.len()], cfg.eps);
+    let mixes = mv(g, &format!("{b}hc_ffn_fn.weight"), &normed)?;
+    let base = f32_vec(g, &format!("{b}hc_ffn_base.weight"))?;
+    let scale = f32_vec(g, &format!("{b}hc_ffn_scale.weight"))?;
+    Ok(hc_gates(
+        &mixes,
+        &base,
+        &scale,
+        hc,
+        cfg.hc_eps,
+        cfg.hc_magnitude,
+    ))
+}
+
+fn dense_ffn(g: &Gguf, b: &str, x: &[f32]) -> Result<Vec<f32>> {
+    let (up, gate) = if mv_many_enabled() {
+        let (ut, uraw) = tensor(g, &format!("{b}ffn_up.weight"))?;
+        let (gt, graw) = tensor(g, &format!("{b}ffn_gate.weight"))?;
+        let mut outs = matvec_many(&[(ut, uraw), (gt, graw)], &[x, x]).into_iter();
+        (outs.next().unwrap(), outs.next().unwrap())
+    } else {
+        (
+            mv(g, &format!("{b}ffn_up.weight"), x)?,
+            mv(g, &format!("{b}ffn_gate.weight"), x)?,
+        )
+    };
+    let act = swiglu_split(&gate, &up);
+    mv(g, &format!("{b}ffn_down.weight"), &act)
+}
+
+/// The one layer whose MoE intermediates are dumped (`HY4_MOE_DUMP_LAYER`, default 1).
+fn moe_dump_layer() -> usize {
+    static LAYER: OnceLock<usize> = OnceLock::new();
+    *LAYER.get_or_init(|| {
+        std::env::var("HY4_MOE_DUMP_LAYER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    })
+}
+
+/// Expert selection as llama.cpp's `build_moe_ffn` does it: the `n_used` experts
+/// with the largest `sigmoid(logit) + bias`, in that order, each weighted by its
+/// un-biased `sigmoid(logit)`.
+fn select_experts(logits: &[f32], bias: &[f32], n_used: usize) -> (Vec<usize>, Vec<f32>) {
+    let mut sel: Vec<(f32, usize)> = logits
+        .iter()
+        .zip(bias)
+        .enumerate()
+        .map(|(e, (&l, &b))| (sigmoid(l) + b, e))
+        .collect();
+    sel.sort_by(|a, b| b.0.total_cmp(&a.0));
+    sel.truncate(n_used);
+    let weights = sel.iter().map(|&(_, e)| sigmoid(logits[e])).collect();
+    (sel.into_iter().map(|(_, e)| e).collect(), weights)
+}
+
+/// Normalize expert weights the way ggml does: the sum is accumulated in double
+/// and narrowed once (`ggml_sum_rows`), floored at `min_sum` (`ggml_clamp`),
+/// and each weight is divided by it before being scaled. A plain f32 running
+/// sum lands an ulp away and shifts every weight.
+fn normalize_expert_weights(raw: &[f32], min_sum: f32, scale: f32) -> Vec<f32> {
+    let sum = raw.iter().fold(0.0f64, |acc, &v| acc + f64::from(v)) as f32;
+    let sum = sum.max(min_sum);
+    raw.iter().map(|&w| w / sum * scale).collect()
+}
+fn moe_ffn(g: &Gguf, b: &str, x: &[f32], cfg: &Config, il: usize) -> Result<Vec<f32>> {
+    let logits = mv(g, &format!("{b}ffn_gate_inp.weight"), x)?;
+    let bias = f32_vec(g, &format!("{b}exp_probs_b.bias"))?;
+    let (ids, raw) = select_experts(&logits, &bias, cfg.n_expert_used);
+    let weights = normalize_expert_weights(&raw, 6.103515625e-5, cfg.expert_weights_scale);
+    let dbg = dump_dir().is_some() && il == moe_dump_layer();
+    if dbg {
+        dump("moe_logits", &logits);
+        dump("moe_raw_weights", &raw);
+        dump("moe_weights", &weights);
+        dump(
+            "moe_ids",
+            &ids.iter().map(|&e| e as f32).collect::<Vec<_>>(),
+        );
+    }
+    let routed = mv(g, &format!("{b}ffn_routed_down.weight"), x)?;
+    if dbg {
+        dump("moe_routed", &routed);
+    }
+    // One dispatch for up+gate across all selected experts (two before batching), then
+    // a sequential activation/accumulation pass. Down stays its own dispatch.
+    let (ut, uraw) = tensor(g, &format!("{b}ffn_up_exps.weight"))?;
+    let (gt, graw) = tensor(g, &format!("{b}ffn_gate_exps.weight"))?;
+    let (ups, gates) = if mv_many_enabled() {
+        experts_matvec_pair(ut, uraw, gt, graw, &ids, &routed)
+    } else {
+        let xs = vec![routed.clone(); ids.len()];
+        (
+            experts_matvec(ut, uraw, &ids, &xs),
+            experts_matvec(gt, graw, &ids, &xs),
+        )
+    };
+    // ggml_swiglu_clamp: a scalar loop with libm `expf`, the gate capped and the
+    // up value clamped at the limit (10 in this checkpoint).
+    let acts: Vec<Vec<f32>> = gates
+        .iter()
+        .zip(&ups)
+        .map(|(gate, up)| {
+            gate.iter()
+                .zip(up)
+                .map(|(&g, &u)| {
+                    let g = g.min(10.0);
+                    let u = u.clamp(-10.0, 10.0);
+                    g / (1.0 + expf(-g)) * u
+                })
+                .collect()
+        })
+        .collect();
+    let (dt, draw) = tensor(g, &format!("{b}ffn_down_exps.weight"))?;
+    let downs = experts_matvec(dt, draw, &ids, &acts);
+    if dbg {
+        for (idx, &e) in ids.iter().enumerate() {
+            dump(&format!("moe_up_e{e}"), &ups[idx]);
+            dump(&format!("moe_gate_e{e}"), &gates[idx]);
+            dump(&format!("moe_situ_e{e}"), &acts[idx]);
+            dump(&format!("moe_down_e{e}"), &downs[idx]);
+        }
+    }
+    // routed_up is linear: apply once to the weighted sum of expert outputs.
+    let mut summed = vec![0.0f32; downs[0].len()];
+    for (idx, d) in downs.iter().enumerate() {
+        for (s, &v) in summed.iter_mut().zip(d) {
+            *s += weights[idx] * v;
+        }
+    }
+    if dbg {
+        dump("moe_summed", &summed);
+    }
+    let mut out = mv(g, &format!("{b}ffn_routed_up.weight"), &summed)?;
+    if dbg {
+        dump("moe_routed_up", &out);
+    }
+    // Shared gate/up take the same ffn-normed input: one dispatch for both.
+    let (sg, su) = if mv_many_enabled() {
+        let (st, sraw) = tensor(g, &format!("{b}ffn_gate_shexp.weight"))?;
+        let (sut, suraw) = tensor(g, &format!("{b}ffn_up_shexp.weight"))?;
+        let mut outs = matvec_many(&[(st, sraw), (sut, suraw)], &[x, x]).into_iter();
+        (outs.next().unwrap(), outs.next().unwrap())
+    } else {
+        (
+            mv(g, &format!("{b}ffn_gate_shexp.weight"), x)?,
+            mv(g, &format!("{b}ffn_up_shexp.weight"), x)?,
+        )
+    };
+    let sa = swiglu_split(&sg, &su);
+    let shared = mv(g, &format!("{b}ffn_down_shexp.weight"), &sa)?;
+    if dbg {
+        dump("moe_sh_gate", &sg);
+        dump("moe_sh_up", &su);
+        dump("moe_sh_act", &sa);
+        dump("moe_shared", &shared);
+    }
+    for (o, &v) in out.iter_mut().zip(&shared) {
+        *o += v;
+    }
+    Ok(out)
+}
+
+/// One prompt token's in-flight work. A batch owns one of these per token; all fields
+/// are per-token (the cross-token state lives in [`State`]).
+struct TokenWork {
+    token: u32,
+    pos: usize,
+    /// History visible to the Engram n-gram hash (the tokens before this one).
+    history: Vec<u32>,
+    /// iHC streams: `[hc_count][hidden]`, flattened.
+    streams: Vec<f32>,
+    /// Attention iHC post gates, applied after the attention scatter.
+    post: Vec<f32>,
+    /// Attention-normed iHC reduction, shared by q/kv projections and the attn gate.
+    cur: Vec<f32>,
+    /// Normalized q_a projection.
+    qr: Vec<f32>,
+    /// q_b projection after RoPE: `[heads][key_len_mla]`.
+    qb: Vec<f32>,
+    /// q_nope (q_b tail before RoPE) fed to wk_b: `[heads][key_len_mla - rope_dim]`.
+    qnope: Vec<f32>,
+    /// q_nope @ wk_b: `[heads][kv_lora_rank]`.
+    qabsorbed: Vec<f32>,
+    /// MLA KV cell appended to the cache before attention.
+    krow: Vec<f32>,
+    /// Indexer LID row, if this layer uses the real indexer.
+    lid_row: Option<Vec<f32>>,
+    /// Attention output per head `[heads][value_len]`, fed to wv_b.
+    attn: Vec<f32>,
+    /// wv_b-decompressed per-head values: `[heads][kv_lora_rank]`.
+    decompressed: Vec<f32>,
+}
+
+impl<'a> Model<'a> {
+    pub fn new(g: &'a Gguf, cfg: Config, shard2: Option<std::path::PathBuf>) -> Result<Self> {
+        Ok(Self { g, cfg, shard2 })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// Single-token forward. Unchanged semantics: returns this token's logits.
+    pub fn forward(&self, st: &mut State, token: u32) -> Result<Vec<f32>> {
+        self.forward_one(st, token, true)
+    }
+
+    /// Batched prompt prefill. State-equivalent to calling `forward` for each token;
+    /// only the LAST token's logits are returned (the caller discards the rest).
+    /// See [`prefill_batch_enabled`] for what is actually batched.
+    pub fn forward_prompt_batch(&self, st: &mut State, tokens: &[u32]) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bsz = prefill_batch_size();
+        let mut logits = Vec::new();
+        for chunk in tokens.chunks(bsz) {
+            let engram = self
+                .shard2
+                .as_ref()
+                .map(|p| crate::hy4_engram::Engram::new(self.g, p, &self.cfg))
+                .transpose()?;
+            let mut works = Vec::with_capacity(chunk.len());
+            // Tokens earlier in this chunk are not committed to `st` yet, but the
+            // Engram n-gram hash must see them just as the sequential path would.
+            let mut seen: Vec<u32> = Vec::with_capacity(chunk.len());
+            for (i, &token) in chunk.iter().enumerate() {
+                let mut w = self.token_work(st, token)?;
+                w.pos = st.pos + i; // st.pos is only committed at the end of the chunk
+                w.history.extend_from_slice(&seen);
+                works.push(w);
+                seen.push(token);
+            }
+            for il in 0..self.cfg.n_layers - self.cfg.nextn_layers {
+                let b = format!("blk.{il}.");
+                // Phase 1: all per-token pre-attention projections. These depend only on
+                // the token's own embeddings and iHC streams, not on the KV cache.
+                for w in &mut works {
+                    DUMP_POS.store(w.pos, Ordering::Relaxed);
+                    self.layer_pre(w, il, &b, engram.as_ref())?;
+                }
+                // Phase 2: one Rayon dispatch for q_nope @ wk_b across every token/head.
+                let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
+                let qnope: Vec<Vec<f32>> = works.iter().map(|w| w.qnope.clone()).collect();
+                let absorbed = heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &qnope);
+                for (w, a) in works.iter_mut().zip(absorbed) {
+                    DUMP_POS.store(w.pos, Ordering::Relaxed);
+                    w.qabsorbed = a;
+                    if dump_layer(il) {
+                        dump("qabsorbed", &w.qabsorbed);
+                    }
+                }
+                // Phase 3: commit this layer's KV cells in token order and run the
+                // (cheap, causal) attention score loop. Later batch tokens cannot see
+                // earlier tokens' future layers because each layer is a full barrier.
+                for w in &mut works {
+                    DUMP_POS.store(w.pos, Ordering::Relaxed);
+                    st.kv[il].push(kv_cell(&w.krow));
+                    if let Some(row) = w.lid_row.take() {
+                        st.lid[il].push(row);
+                    }
+                    self.layer_scores(st, w, il, &b)?;
+                }
+                // Phase 4: one Rayon dispatch for the MLA value decompression.
+                let (vt, vraw) = tensor(self.g, &format!("{b}attn_v_b.weight"))?;
+                let attns: Vec<Vec<f32>> = works.iter().map(|w| w.attn.clone()).collect();
+                let decompressed = heads_matvec_many(vt, vraw, self.cfg.head_counts[il], &attns);
+                for (w, d) in works.iter_mut().zip(decompressed) {
+                    DUMP_POS.store(w.pos, Ordering::Relaxed);
+                    w.decompressed = d;
+                    if dump_layer(il) {
+                        dump("attn_values", &w.attn);
+                        dump("attn_kqv", &w.decompressed);
+                    }
+                }
+                // Phase 5: post-attention scatter and the FFN/MoE recurrence.
+                for w in &mut works {
+                    DUMP_POS.store(w.pos, Ordering::Relaxed);
+                    self.layer_post(w, il, &b)?;
+                }
+            }
+            // Commit cross-token state only once every layer has seen the whole chunk,
+            // so the next chunk's Engram history and RoPE positions stay identical.
+            for w in &works {
+                st.pos += 1;
+                st.prev_token = w.token;
+                st.tokens.push(w.token);
+            }
+            logits = self.head(works.last().unwrap())?;
+        }
+        Ok(logits)
+    }
+
+    fn forward_one(&self, st: &mut State, token: u32, need_logits: bool) -> Result<Vec<f32>> {
+        let mut w = self.token_work(st, token)?;
+        let engram = self
+            .shard2
+            .as_ref()
+            .map(|p| crate::hy4_engram::Engram::new(self.g, p, &self.cfg))
+            .transpose()?;
+        for il in 0..self.cfg.n_layers - self.cfg.nextn_layers {
+            DUMP_LAYER.store(il, Ordering::Relaxed);
+            let b = format!("blk.{il}.");
+            self.layer_pre(&mut w, il, &b, engram.as_ref())?;
+            let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
+            w.qabsorbed = heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &[w.qnope.clone()])
+                .pop()
+                .unwrap();
+            if dump_layer(il) {
+                dump("qabsorbed", &w.qabsorbed);
+            }
+            st.kv[il].push(kv_cell(&w.krow));
+            if let Some(row) = w.lid_row.take() {
+                st.lid[il].push(row);
+            }
+            self.layer_scores(st, &mut w, il, &b)?;
+            let (vt, vraw) = tensor(self.g, &format!("{b}attn_v_b.weight"))?;
+            w.decompressed =
+                heads_matvec_many(vt, vraw, self.cfg.head_counts[il], &[w.attn.clone()])
+                    .pop()
+                    .unwrap();
+            if dump_layer(il) {
+                dump("attn_values", &w.attn);
+                dump("attn_kqv", &w.decompressed);
+            }
+            self.layer_post(&mut w, il, &b)?;
+            if dump_layer(il) {
+                dump("l_out", &w.streams);
+            }
+        }
+        if dump_dir().is_some() && std::env::var_os("HY4_DUMP_KV_CELLS").is_some() {
+            for (il, cells) in st.kv.iter().enumerate() {
+                let flat: Vec<f32> = cells.iter().flatten().copied().collect();
+                dump(&format!("kvcell_{il}"), &flat);
+            }
+        }
+        st.pos += 1;
+        st.prev_token = token;
+        st.tokens.push(token);
+        if need_logits {
+            self.head(&w)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Embedding + initial iHC streams for one token. Does not touch `st`.
+    fn token_work(&self, st: &State, token: u32) -> Result<TokenWork> {
+        let g = self.g;
+        let cfg = &self.cfg;
+        let pos = st.pos;
+        DUMP_POS.store(pos, Ordering::Relaxed);
+        let (te, traw) = tensor(g, "token_embd.weight")?;
+        if std::env::var_os("HY4_DEBUG_OFFSETS").is_some() {
+            eprintln!(
+                "token_embd offset={} ty={:?} rb={}",
+                te.offset,
+                te.ty,
+                te.ty
+                    .row_bytes(te.dims[0] as usize)
+                    .expect("hy4: row_bytes")
+            );
+        }
+        // token embedding is a row lookup, not a projection.
+        let cols = te.dims[0] as usize;
+        let rb = te.ty.row_bytes(cols).expect("hy4: row_bytes");
+        let mut emb = vec![0.0f32; cols];
+        dequant(
+            te.ty,
+            &traw[token as usize * rb..(token as usize + 1) * rb],
+            &mut emb,
+        )
+        .expect("hy4: token embedding row");
+        if std::env::var_os("HY4_DEBUG_OFFSETS").is_some() {
+            eprintln!("EMB token={token} first={:?}", &emb[..8]);
+        }
+        let mut streams = Vec::with_capacity(cfg.hidden * cfg.hc_count);
+        for _ in 0..cfg.hc_count {
+            streams.extend_from_slice(&emb);
+        }
+        dump("hc_init", &streams);
+        Ok(TokenWork {
+            token,
+            pos,
+            history: st.tokens.clone(),
+            streams,
+            post: Vec::new(),
+            cur: Vec::new(),
+            qr: Vec::new(),
+            qb: Vec::new(),
+            qnope: Vec::new(),
+            qabsorbed: Vec::new(),
+            krow: Vec::new(),
+            lid_row: None,
+            attn: Vec::new(),
+            decompressed: Vec::new(),
+        })
+    }
+
+    /// Attention-side work up to (but excluding) q_nope @ wk_b. Also builds the new
+    /// MLA KV cell and, optionally, the indexer LID row; the caller appends them to the
+    /// cache before running attention so causality is preserved.
+    fn layer_pre(
+        &self,
+        w: &mut TokenWork,
+        il: usize,
+        b: &str,
+        engram: Option<&crate::hy4_engram::Engram>,
+    ) -> Result<()> {
+        let g = self.g;
+        let cfg = &self.cfg;
+        if let Some(en) = engram {
+            if en.has_layer(il) {
+                let n_prev = cfg.ple_ngram.saturating_sub(1);
+                let start = w.history.len().saturating_sub(n_prev);
+                let delta = en.delta(il, w.token, &w.history[start..], &w.streams)?;
+                if dump_layer(il) {
+                    dump("engram_delta", &delta);
+                }
+                for (s, &d) in w.streams.iter_mut().zip(&delta) {
+                    *s += d;
+                }
+            }
+        }
+        let (pre, post) = hc_pre(g, b, &w.streams, cfg)?;
+        let mut cur = vec![0.0f32; cfg.hidden];
+        for s in 0..cfg.hc_count {
+            for (c, &v) in cur
+                .iter_mut()
+                .zip(&w.streams[s * cfg.hidden..(s + 1) * cfg.hidden])
+            {
+                *c += v * pre[s];
+            }
+        }
+        if dump_layer(il) {
+            dump("hc_attn_pre", &pre);
+            dump("hc_attn_post_gate", &post);
+        }
+        w.post = post;
+        w.cur = cur;
+        self.layer_attn(g, b, w, il)
+    }
+
+    /// MLA q/kv projections, RoPE, KV cell assembly and indexer LID row.
+    fn layer_attn(&self, g: &Gguf, b: &str, w: &mut TokenWork, il: usize) -> Result<()> {
+        let cfg = &self.cfg;
+        let pos = w.pos;
+        let cur = w.cur.clone();
+        let an = f32_vec(g, &format!("{b}attn_norm.weight"))?;
+        let cur = rms_norm(&cur, &an, cfg.eps);
+        if dump_layer(il) {
+            dump("attn_norm", &cur);
+        }
+
+        // MLA q/kv compressions share `cur`: one dispatch for both.
+        let (qa, kva) = if mv_many_enabled() {
+            let (qat, qaraw) = tensor(g, &format!("{b}attn_q_a.weight"))?;
+            let (kvt, kvraw) = tensor(g, &format!("{b}attn_kv_a_mqa.weight"))?;
+            let mut outs = matvec_many(&[(qat, qaraw), (kvt, kvraw)], &[&cur, &cur]).into_iter();
+            (outs.next().unwrap(), outs.next().unwrap())
+        } else {
+            (
+                mv(g, &format!("{b}attn_q_a.weight"), &cur)?,
+                mv(g, &format!("{b}attn_kv_a_mqa.weight"), &cur)?,
+            )
+        };
+        let qan = f32_vec(g, &format!("{b}attn_q_a_norm.weight"))?;
+        let qr = rms_norm(&qa, &qan, cfg.eps);
+        if dump_layer(il) {
+            dump("q_resid", &qr);
+        }
+        let heads = cfg.head_counts[il];
+        let mut qb = mv(g, &format!("{b}attn_q_b.weight"), &qr)?;
+        let qdim = cfg.key_len_mla; // 256 per head
+        let rope_base = if cfg.swa_pattern[il] {
+            cfg.freq_base_swa
+        } else {
+            cfg.freq_base
+        };
+        for h in 0..heads {
+            rope_tail(
+                &mut qb[h * qdim..(h + 1) * qdim],
+                cfg.qk_rope_dim,
+                pos,
+                rope_base,
+            );
+        }
+
+        // MLA kv path: compressed [512] + rope tail [64].
+        if dump_layer(il) {
+            dump("kva_raw", &kva);
+        }
+        let kvn = f32_vec(g, &format!("{b}attn_kv_a_norm.weight"))?;
+        let mut kv = vec![0.0f32; cfg.kv_lora_rank];
+        kv.copy_from_slice(&kva[..cfg.kv_lora_rank]);
+        kv = rms_norm(&kv, &kvn, cfg.eps);
+        let mut kpe = vec![0.0f32; cfg.qk_rope_dim];
+        kpe.copy_from_slice(&kva[cfg.kv_lora_rank..]);
+        rope_tail(&mut kpe, cfg.qk_rope_dim, pos, rope_base);
+        if dump_layer(il) {
+            dump("k_pe", &kpe);
+            dump("kv_cmpr", &kv);
+        }
+        let mut krow = Vec::with_capacity(cfg.kv_lora_rank + cfg.qk_rope_dim);
+        krow.extend_from_slice(&kv);
+        krow.extend_from_slice(&kpe);
+
+        // Absorb q_nope with wk_b: [192,512,heads] -> [512,heads]. The actual matvec
+        // is deferred to `heads_matvec_many` so a whole prefill batch shares one dispatch.
+        let (kt, _) = tensor(g, &format!("{b}attn_k_b.weight"))?;
+        let qnope_dim = cfg.key_len_mla - cfg.qk_rope_dim;
+        let mut qnope = vec![0.0f32; qnope_dim * heads];
+        for h in 0..heads {
+            qnope[h * qnope_dim..(h + 1) * qnope_dim]
+                .copy_from_slice(&qb[h * qdim..h * qdim + qnope_dim]);
+        }
+        if std::env::var_os("HY4_DEBUG_OFFSETS").is_some() && il == 0 {
+            eprintln!(
+                "q_b offset={} wk_b offset={} wv_b offset={}",
+                tensor(g, &format!("{b}attn_q_b.weight"))
+                    .map(|x| x.0.offset)
+                    .unwrap_or(0),
+                kt.offset,
+                tensor(g, &format!("{b}attn_v_b.weight"))
+                    .map(|x| x.0.offset)
+                    .unwrap_or(0)
+            );
+        }
+
+        let sinks = f32_vec(g, &format!("{b}attn_sinks.weight"))?;
+        if dump_layer(il) {
+            dump("sinks", &sinks);
+            // The oracle's `q_pe` holds only the rotated tails, 64 per head.
+            let tails: Vec<f32> = (0..heads)
+                .flat_map(|h| &qb[h * qdim + qnope_dim..(h + 1) * qdim])
+                .copied()
+                .collect();
+            dump("q_pe", &tails);
+        }
+        // Optional real pooled indexer; short prompts can use the all-causal stub.
+        let lid_row = if std::env::var_os("HY4_USE_INDEXER").is_some()
+            && cfg.indexer_types.get(il).copied().unwrap_or(false)
+        {
+            let idx = crate::hy4_indexer::Indexer::new(g, b, cfg)?;
+            Some(idx.lid_row(&cur)?)
+        } else {
+            None
+        };
+        w.cur = cur;
+        w.qr = qr;
+        w.qb = qb;
+        w.qnope = qnope;
+        w.krow = krow;
+        w.lid_row = lid_row;
+        Ok(())
+    }
+
+    /// Causal attention scores over the cache plus this token's sink. The new KV cell
+    /// must already be in `st.kv[il]`; indexer selection, when enabled, uses the LID
+    /// rows committed so far (no future tokens).
+    fn layer_scores(&self, st: &State, w: &mut TokenWork, il: usize, b: &str) -> Result<()> {
+        let g = self.g;
+        let cfg = &self.cfg;
+        let heads = cfg.head_counts[il];
+        let qdim = cfg.key_len_mla;
+        let qnope_dim = qdim - cfg.qk_rope_dim;
+        let kr = cfg.kv_lora_rank;
+        let selected_keys: Option<Vec<Vec<f32>>> = if std::env::var_os("HY4_USE_INDEXER").is_some()
+            && cfg.indexer_types.get(il).copied().unwrap_or(false)
+        {
+            let idx = crate::hy4_indexer::Indexer::new(g, b, cfg)?;
+            let sel = idx.select(&w.cur, &w.qr, w.pos, &st.lid[il], self.rope_base(il))?;
+            let n_cells = st.kv[il].len();
+            let mut seen = std::collections::HashSet::new();
+            Some(
+                sel.into_iter()
+                    .filter(|&i| i < n_cells && seen.insert(i))
+                    .map(|i| st.kv[il][i].clone())
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let keys: &[Vec<f32>] = selected_keys.as_deref().unwrap_or(&st.kv[il]);
+        let sinks = f32_vec(g, &format!("{b}attn_sinks.weight"))?;
+        let scale = 1.0 / (cfg.key_len_mla as f32).sqrt();
+        let mut attn = vec![0.0f32; heads * cfg.value_len];
+        for h in 0..heads {
+            // kq = mul_mat(k_f16, q_f32) over one 576-wide row: the cell is
+            // [kv_cmpr | rope], the query [q_nope @ w_k_b | q_pe].
+            let mut qv = Vec::with_capacity(qdim);
+            qv.extend_from_slice(&w.qabsorbed[h * kr..(h + 1) * kr]);
+            qv.extend_from_slice(&w.qb[h * qdim + qnope_dim..h * qdim + qdim]);
+            let scores: Vec<f32> = keys
+                .iter()
+                .map(|key| {
+                    dot_f16_f32_ggml(
+                        key[..kr]
+                            .iter()
+                            .zip(&qv[..kr])
+                            .chain(key[kr..].iter().zip(&qv[kr..])),
+                    ) * scale
+                })
+                .collect();
+            if dump_layer(il) && h == 0 {
+                dump("scores_h0", &scores);
+            }
+            let vdim = cfg.value_len;
+            let out = flash_attention(&scores, keys.iter().map(|k| &k[..vdim]), vdim, sinks[h]);
+            attn[h * vdim..(h + 1) * vdim].copy_from_slice(&out);
+        }
+        w.attn = attn;
+        Ok(())
+    }
+
+    fn rope_base(&self, il: usize) -> f64 {
+        if self.cfg.swa_pattern[il] {
+            self.cfg.freq_base_swa
+        } else {
+            self.cfg.freq_base
+        }
+    }
+
+    /// Post-attention scatter + FFN/MoE. `w.decompressed` must be ready.
+    fn layer_post(&self, w: &mut TokenWork, il: usize, b: &str) -> Result<()> {
+        let g = self.g;
+        let cfg = &self.cfg;
+        let gate = mv(g, &format!("{b}attn_gate.weight"), &w.cur)?;
+        let mut gated = w.decompressed.clone();
+        for (a, &gval) in gated.iter_mut().zip(&gate) {
+            *a *= sigmoid(gval);
+        }
+        if dump_layer(il) {
+            dump("attn_gated", &gated);
+        }
+        let mut ao = mv(g, &format!("{b}attn_output.weight"), &gated)?;
+        if dump_layer(il) {
+            dump("attn_out_raw", &ao);
+        }
+        let pan = f32_vec(g, &format!("{b}post_attention_norm.weight"))?;
+        ao = rms_norm(&ao, &pan, cfg.eps);
+        if dump_layer(il) {
+            dump("attn_out", &ao);
+        }
+
+        // Scatter back into four streams with attention post gates.
+        // `post` was computed in layer_pre and stored in the work item.
+        let post = w.post.clone();
+        for s in 0..cfg.hc_count {
+            for i in 0..cfg.hidden {
+                w.streams[s * cfg.hidden + i] += post[s] * ao[i];
+            }
+        }
+
+        // FFN pre: recompute both gate sets from the scattered streams, reduce with `pre`.
+        let (pre_ffn, post_ffn) = hc_ffn(g, b, &w.streams, cfg)?;
+        // The oracle's cb_eval dump_cb writes every tensor whose name
+        // matches, so duplicate `hc_pre-0` / `hc_post_gate-0` names
+        // (attention and FFN in the same layer) leave the FFN values
+        // in the file. Use the same names here for an apples-to-apples
+        // comparison; the attention gates stay under their own names.
+        if dump_layer(il) {
+            dump("hc_pre", &pre_ffn);
+            dump("hc_post_gate", &post_ffn);
+        }
+        let mut ffn_in = vec![0.0f32; cfg.hidden];
+        for s in 0..cfg.hc_count {
+            for i in 0..cfg.hidden {
+                ffn_in[i] += w.streams[s * cfg.hidden + i] * pre_ffn[s];
+            }
+        }
+        let fnorm = f32_vec(g, &format!("{b}ffn_norm.weight"))?;
+        let ffn_in = rms_norm(&ffn_in, &fnorm, cfg.eps);
+        if dump_layer(il) {
+            dump("ffn_norm", &ffn_in);
+        }
+
+        let ffn_out = if il < cfg.leading_dense {
+            // Dense FFN at layer 0; other PLE layers use MoE too in llama.cpp.
+            dense_ffn(g, b, &ffn_in)?
+        } else {
+            moe_ffn(g, b, &ffn_in, cfg, il)?
+        };
+        let pfn = f32_vec(g, &format!("{b}post_ffw_norm.weight"))?;
+        let ffn_out = rms_norm(&ffn_out, &pfn, cfg.eps);
+        if dump_layer(il) {
+            dump("ffn_out", &ffn_out);
+        }
+        for s in 0..cfg.hc_count {
+            for i in 0..cfg.hidden {
+                w.streams[s * cfg.hidden + i] += post_ffn[s] * ffn_out[i];
+            }
+        }
+        Ok(())
+    }
+
+    /// Head: hc reduce -> output norm -> lm_head.
+    fn head(&self, w: &TokenWork) -> Result<Vec<f32>> {
+        let g = self.g;
+        let cfg = &self.cfg;
+        dump("l_out", &w.streams);
+        let mut flat = Vec::with_capacity(cfg.hidden * cfg.hc_count);
+        for s in 0..cfg.hc_count {
+            flat.extend_from_slice(&w.streams[s * cfg.hidden..(s + 1) * cfg.hidden]);
+        }
+        let mixes = mv(
+            g,
+            "output_hc_fn.weight",
+            &rms_norm(&flat, &vec![1.0; flat.len()], cfg.eps),
+        )?;
+        let hbase = f32_vec(g, "output_hc_base.weight")?;
+        let hscale = f32_vec(g, "output_hc_scale.weight")?[0];
+        let mut hidden = vec![0.0f32; cfg.hidden];
+        for s in 0..cfg.hc_count {
+            let wt = sigmoid(mixes[s] * hscale + hbase[s]) + 1e-6;
+            for i in 0..cfg.hidden {
+                hidden[i] += wt * w.streams[s * cfg.hidden + i];
+            }
+        }
+        dump("hc_head", &hidden);
+        let on = f32_vec(g, "output_norm.weight")?;
+        hidden = rms_norm(&hidden, &on, cfg.eps);
+        dump("result_norm", &hidden);
+        let logits = matvec(
+            tensor(g, "output.weight")?.0,
+            g.bytes(g.tensor("output.weight")?),
+            &hidden,
+        );
+        dump("logits", &logits);
+        Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(name: &str, ty: GgmlType, dims: Vec<u64>) -> TensorInfo {
+        TensorInfo {
+            name: name.into(),
+            dims,
+            ty,
+            offset: 0,
+            nbytes: 0,
+        }
+    }
+
+    fn assert_bits(got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.to_bits(), w.to_bits());
+        }
+    }
+
+    #[test]
+    fn matvec_many_is_bit_identical_to_separate_dispatches() {
+        let x: Vec<f32> = (0..32).map(|i| (i as f32 - 8.0) * 0.125).collect();
+        let f32_raw: Vec<u8> = (0..32 * 3)
+            .flat_map(|i| ((i as f32) * 0.01).to_le_bytes())
+            .collect();
+        let mut q8_raw = Vec::new();
+        for r in 0..2 {
+            q8_raw.extend_from_slice(&half::f16::from_f32(0.125).to_le_bytes());
+            for j in 0..32 {
+                q8_raw.push((j as i8).wrapping_sub(16).wrapping_add(r as i8) as u8);
+            }
+        }
+        let t1 = info("f32", GgmlType::F32, vec![32, 3]);
+        let t2 = info("q8_0", GgmlType::Q8_0, vec![32, 2]);
+        let got = matvec_many(&[(&t1, &f32_raw), (&t2, &q8_raw)], &[&x, &x]);
+        assert_bits(&got[0], &matvec(&t1, &f32_raw, &x));
+        assert_bits(&got[1], &matvec(&t2, &q8_raw, &x));
+    }
+
+    #[test]
+    fn experts_matvec_pair_is_bit_identical_to_separate_dispatches() {
+        let x: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.0625).collect();
+        let up_raw: Vec<u8> = (0..4 * 3 * 32)
+            .flat_map(|i| ((i as f32) * 0.002).to_le_bytes())
+            .collect();
+        let gate_raw: Vec<u8> = (0..4 * 2 * 32)
+            .flat_map(|i| ((i as f32) * -0.003).to_le_bytes())
+            .collect();
+        let tu = info("up", GgmlType::F32, vec![32, 3, 4]);
+        let tg = info("gate", GgmlType::F32, vec![32, 2, 4]);
+        let ids = [3usize, 1usize];
+        let xs = vec![x.clone(); 2];
+        let (ups, gates) = experts_matvec_pair(&tu, &up_raw, &tg, &gate_raw, &ids, &x);
+        for (got, want) in ups.iter().zip(experts_matvec(&tu, &up_raw, &ids, &xs)) {
+            assert_bits(got, &want);
+        }
+        for (got, want) in gates.iter().zip(experts_matvec(&tg, &gate_raw, &ids, &xs)) {
+            assert_bits(got, &want);
+        }
+    }
+
+    #[test]
+    fn heads_matvec_many_batches_are_bit_identical() {
+        let heads = 3usize;
+        let cols = 32usize;
+        let rows = 5usize;
+        let raw: Vec<u8> = (0..heads * rows * cols)
+            .flat_map(|i| ((i as f32) * 0.003 - 0.2).to_le_bytes())
+            .collect();
+        let t = info("heads", GgmlType::F32, vec![cols as u64, rows as u64]);
+        let xs: Vec<Vec<f32>> = (0..4)
+            .map(|ti| {
+                (0..heads * cols)
+                    .map(|j| (j as f32 + ti as f32) * 0.031 - 1.0)
+                    .collect()
+            })
+            .collect();
+        let batched = heads_matvec_many(&t, &raw, heads, &xs);
+        for (out, x) in batched.iter().zip(&xs) {
+            for h in 0..heads {
+                let mut want = vec![0.0f32; rows];
+                let base = &raw[h * rows * cols * 4..];
+                let xh = &x[h * cols..(h + 1) * cols];
+                for r in 0..rows {
+                    let row = &base[r * cols * 4..(r + 1) * cols * 4];
+                    let w: Vec<f32> = bytemuck::cast_slice(row).to_vec();
+                    want[r] = w.iter().zip(xh).map(|(a, b)| a * b).sum();
+                }
+                assert_bits(&out[h * rows..(h + 1) * rows], &want);
+            }
+        }
+    }
+
+    #[test]
+    fn heads_matvec_many_q8_0_matches_per_head_dot_q8() {
+        let heads = 2usize;
+        let cols = 32usize;
+        let rows = 3usize;
+        let mut raw = Vec::new();
+        for h in 0..heads {
+            for r in 0..rows {
+                raw.extend_from_slice(&half::f16::from_f32(0.25 + h as f32).to_le_bytes());
+                for j in 0..cols {
+                    raw.push((j as i8).wrapping_sub(16).wrapping_add(r as i8) as u8);
+                }
+            }
+        }
+        let t = info("q8_heads", GgmlType::Q8_0, vec![cols as u64, rows as u64]);
+        let xs: Vec<Vec<f32>> = (0..3)
+            .map(|ti| {
+                (0..heads * cols)
+                    .map(|j| (j as f32 - 30.0) * 0.125 + ti as f32)
+                    .collect()
+            })
+            .collect();
+        let got = heads_matvec_many(&t, &raw, heads, &xs);
+        for (out, x) in got.iter().zip(&xs) {
+            for h in 0..heads {
+                let qx = QuantX::from_f32(&x[h * cols..(h + 1) * cols]);
+                let base = h * rows * t.ty.row_bytes(cols).expect("hy4: row_bytes");
+                for r in 0..rows {
+                    let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
+                    let want = dot_q8(
+                        t.ty,
+                        &raw[base + r * rb..base + (r + 1) * rb],
+                        &qx,
+                        &x[h * cols..(h + 1) * cols],
+                    );
+                    assert_eq!(out[h * rows + r].to_bits(), want.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hc_gates_match_llama_cpp_oracle() {
+        // Mixes reconstructed from layer 0's GGUF hc_ffn weights and the
+        // oracle's pre-FFN streams (derived from its l_out/ffn_out dumps);
+        // expected gates are the oracle's hc_pre-0 / hc_post_gate-0 dumps.
+        let mixes = [
+            46.363404919962626,
+            13.768153751825583,
+            61.25920194286107,
+            -0.21866374971841163,
+            -71.4978042631353,
+            -73.01675480395812,
+            -68.49864367902363,
+            -75.44309509037527,
+        ];
+        let base = [
+            -0.45957013964653015,
+            -1.0124915838241577,
+            -0.5869624018669128,
+            -1.2386435270309448,
+            -1.0106960535049438,
+            -0.9643658995628357,
+            -0.9665372967720032,
+            -0.9494650959968567,
+        ];
+        let scale = [0.036176469177007675, 0.03920025750994682];
+        let (pre, post) = hc_gates(&mixes, &base, &scale, 4, 1e-6, 2.0);
+        let want_pre = [0.77165854, 0.37416163, 0.8360582, 0.2232982];
+        let want_post = [0.04319239, 0.04263756, 0.05058242, 0.0394159];
+        for (got, want) in pre.iter().zip(want_pre) {
+            assert!((got - want).abs() < 1e-6, "pre: {got} != {want}");
+        }
+        for (got, want) in post.iter().zip(want_post) {
+            assert!((got - want).abs() < 1e-6, "post: {got} != {want}");
+        }
+    }
+
+    /// `ggml_v_expf` golden bits from the oracle's vector `expf`. Note 1.0:
+    /// libm returns 2.7182817, the oracle's polynomial 2.718282, one ulp up.
+    #[test]
+    fn ggml_vector_expf_matches_oracle() {
+        for (x, bits) in [
+            (0.0f32, 0x3f80_0000u32),
+            (1.0, 0x402d_f855),
+            (-1.0, 0x3ebc_5ab2),
+            (0.5, 0x3fd3_094c),
+            (-0.3486, 0x3f34_a723),
+            (2.0, 0x40ec_7326),
+            (7.0, 0x4489_1442),
+            (-7.0, 0x3a6f_0b5d),
+            (20.0, 0x4de7_5844),
+            (-20.0, 0x310d_a432),
+        ] {
+            assert_eq!(ggml_v_expf(x).to_bits(), bits, "v_expf({x})");
+        }
+        // It is a close approximation everywhere in the SiLU domain.
+        for i in -800..=800 {
+            let x = i as f32 / 10.0;
+            let err = (ggml_v_expf(x) - x.exp()).abs() / x.exp();
+            assert!(err < 1e-6, "v_expf({x}) off by {err}");
+        }
+    }
+
+    /// Shared-expert `ffn_swiglu` as the oracle computed it (layer 4). A SiLU
+    /// built on libm `expf` lands an ulp away on several of these.
+    #[test]
+    fn swiglu_split_matches_oracle() {
+        let pairs = [
+            (
+                0.509341835975647f32,
+                0.14487998187541962f32,
+                0.04609522968530655f32,
+            ),
+            (
+                -0.05717168748378754,
+                0.0017693970585241914,
+                -4.9134239816339687e-5,
+            ),
+            (
+                -0.11632166802883148,
+                0.25105804204940796,
+                -0.013753452338278294,
+            ),
+            (
+                -0.3486405909061432,
+                0.28360357880592346,
+                -0.040906086564064026,
+            ),
+            (
+                0.30851563811302185,
+                0.24801473319530487,
+                0.04411346837878227,
+            ),
+            (
+                -0.03281345218420029,
+                0.04021568223834038,
+                -0.0006489834049716592,
+            ),
+            (
+                -0.20192459225654602,
+                0.09503008425235748,
+                -0.008629055693745613,
+            ),
+            (
+                0.05970150604844093,
+                0.07934098690748215,
+                0.002439065370708704,
+            ),
+        ];
+        let gate: Vec<f32> = pairs.iter().map(|p| p.0).collect();
+        let up: Vec<f32> = pairs.iter().map(|p| p.1).collect();
+        let got = swiglu_split(&gate, &up);
+        for (i, (g, u, want)) in pairs.iter().enumerate() {
+            assert_eq!(got[i].to_bits(), want.to_bits(), "silu({g}) * {u}");
+        }
+    }
+
+    /// splitmix64: the state advances before each output and its top 24 bits
+    /// become an f32 in [0, 1).
+    fn unit_stream(seed: u64) -> impl Iterator<Item = f32> {
+        const G: u64 = 0x9E37_79B9_7F4A_7C15;
+        std::iter::successors(Some(seed), |s| Some(s.wrapping_add(G))).map(|s| {
+            let mut z = s.wrapping_add(G);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            (z >> 40) as f32 / (1u64 << 24) as f32
+        })
+    }
+
+    /// FNV-1a over the little-endian bits of `v`.
+    fn fnv1a_bits(v: &[f32]) -> u64 {
+        v.iter().fold(0xcbf2_9ce4_8422_2325, |h, x| {
+            x.to_bits()
+                .to_le_bytes()
+                .into_iter()
+                .fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+        })
+    }
+
+    /// Four cached cells and a query from `unit_stream(seed)`, with the scaled
+    /// logits the model computes for them.
+    fn flash_case(seed: u64, sink: f32) -> (Vec<f32>, Vec<Vec<f32>>, f32) {
+        let mut units = unit_stream(seed);
+        let q: Vec<f32> = (0..576)
+            .map(|_| (units.next().unwrap() * 2.0 - 1.0) * 0.3)
+            .collect();
+        let cells: Vec<Vec<f32>> = units
+            .take(4 * 576)
+            .map(|u| half::f16::from_f32(u * 2.0 - 1.0).to_f32())
+            .collect::<Vec<_>>()
+            .chunks(576)
+            .map(<[f32]>::to_vec)
+            .collect();
+        let scores: Vec<f32> = cells
+            .iter()
+            .map(|cell| dot_f16_f32_ggml(cell.iter().zip(&q)) * 0.0625)
+            .collect();
+        (scores, cells, sink)
+    }
+
+    /// One attention head as ggml's CPU flash-attention kernel computed it
+    /// (`ggml_flash_attn_ext` with sinks, single thread, oracle library). The
+    /// golden values are the FNV-1a of the 512 output bits and the first four
+    /// outputs; the fixtures come from the `hy4-parity` tools.
+    ///
+    /// The cases isolate the two contractions of the running sum one at a time:
+    /// - seed 29: the running maximum rises again at cell 2, after another cell
+    ///   was accumulated. Only the in-loop fused multiply-add matches.
+    /// - seed 1: the sink raises the maximum after four accumulated cells. Only
+    ///   the sink's plain multiply-add matches.
+    ///
+    /// glibc's `expf` is part of the oracle's arithmetic and other libms may
+    /// differ in the last ulp, so this runs only where the oracle was recorded.
+    #[cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn flash_attention_matches_ggml_kernel() {
+        let cases: [(u64, f32, u64, [u32; 4]); 2] = [
+            (
+                29,
+                -3.0,
+                0xfe5e_fc8c_8731_d625,
+                [0xbe6d_0d73, 0xbea3_2715, 0xbeb6_676c, 0x3e5a_1e93],
+            ),
+            (
+                1,
+                1.0,
+                0x4b4f_e1ab_99fb_f3bd,
+                [0xbde4_863b, 0xbdcb_b4b4, 0xba17_22ec, 0xbe3a_c383],
+            ),
+        ];
+        for (seed, sink, want_hash, want_head) in cases {
+            let (scores, cells, sink) = flash_case(seed, sink);
+            let values: Vec<&[f32]> = cells.iter().map(|c| &c[..512]).collect();
+            let out = flash_attention(&scores, values.into_iter(), 512, sink);
+            assert_eq!(
+                fnv1a_bits(&out),
+                want_hash,
+                "seed {seed}: output differs from ggml"
+            );
+            let head: Vec<u32> = out[..4].iter().map(|v| v.to_bits()).collect();
+            assert_eq!(head, want_head, "seed {seed}");
+        }
+    }
+
+    /// Expert weights as the oracle computed them for layer 8. An f32 running
+    /// sum lands an ulp low and shifts 12 of the 16 weights.
+    #[test]
+    fn expert_weights_match_ggml() {
+        let raw = [
+            0.4566124975681305f32,
+            0.44326090812683105,
+            0.3085441291332245,
+            0.25783464312553406,
+            0.2601236104965215,
+            0.23159505426883698,
+            0.14180141687393188,
+            0.1380649358034134,
+            0.11800742894411087,
+            0.11397671699523926,
+            0.11221635341644287,
+            0.10336744785308838,
+            0.09854140877723694,
+            0.10016082972288132,
+            0.09722453355789185,
+            0.09753623604774475,
+        ];
+        let want = [
+            0.5929245948791504f32,
+            0.5755872130393982,
+            0.40065351128578186,
+            0.33480578660964966,
+            0.33777809143066406,
+            0.30073291063308716,
+            0.18413326144218445,
+            0.1792813390493393,
+            0.15323607623577118,
+            0.14800208806991577,
+            0.14571620523929596,
+            0.13422565162181854,
+            0.12795889377593994,
+            0.13006174564361572,
+            0.12624888122081757,
+            0.12665364146232605,
+        ];
+        let got = normalize_expert_weights(&raw, 6.103515625e-5, 3.998);
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.to_bits(), w.to_bits());
+        }
+    }
+
+    /// `rms_norm` as ggml computed it for a vector whose squares lose their low
+    /// bits in an f32 running sum (16777216 + 1 + 1). The double accumulator
+    /// keeps them, which moves every output.
+    #[test]
+    fn rms_norm_accumulates_in_double_like_ggml() {
+        let x = [4096.0f32, 1.0, 1.0];
+        let got = rms_norm(&x, &[1.0; 3], 1e-6);
+        let want = [0x3fdd_b3d6u32, 0x39dd_b3d6, 0x39dd_b3d6];
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.to_bits(), w);
+        }
+    }
+}
