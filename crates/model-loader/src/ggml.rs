@@ -37,6 +37,7 @@ pub enum GgmlType {
     Iq2Xxs,
     Iq2Xs,
     Iq4Nl,
+    Iq4Xs,
 }
 
 impl GgmlType {
@@ -55,11 +56,13 @@ impl GgmlType {
         Self::Iq2Xs,
         Self::Iq3Xxs,
         Self::Iq4Nl,
+        Self::Iq4Xs,
         Self::Iq3S,
         Self::Iq2S,
         Self::Bf16,
         Self::Mxfp4,
         Self::Nvfp4,
+        Self::Iq4Xs,
     ];
 
     /// Decode a raw `ggml_type` u32 discriminant.
@@ -80,6 +83,7 @@ impl GgmlType {
             20 => Self::Iq4Nl,
             21 => Self::Iq3S,
             22 => Self::Iq2S,
+            23 => Self::Iq4Xs,
             30 => Self::Bf16,
             39 => Self::Mxfp4,
             40 => Self::Nvfp4,
@@ -105,6 +109,7 @@ impl GgmlType {
             Self::Iq4Nl => 20,
             Self::Iq3S => 21,
             Self::Iq2S => 22,
+            Self::Iq4Xs => 23,
             Self::Bf16 => 30,
             Self::Mxfp4 => 39,
             Self::Nvfp4 => 40,
@@ -132,6 +137,7 @@ impl GgmlType {
             Self::Iq2Xxs => "IQ2_XXS",
             Self::Iq2Xs => "IQ2_XS",
             Self::Iq4Nl => "IQ4_NL",
+            Self::Iq4Xs => "IQ4_XS",
         }
     }
 
@@ -155,6 +161,7 @@ impl GgmlType {
             Self::Iq2Xxs => (256, 66),
             Self::Iq2Xs => (256, 74),
             Self::Iq4Nl => (32, 18),
+            Self::Iq4Xs => (256, 136),
         };
         BlockLayout {
             block_size,
@@ -181,7 +188,7 @@ impl GgmlType {
     /// Byte size of a row containing `elements` scalars, validating block alignment and overflow.
     pub fn row_bytes(self, elements: usize) -> Result<usize, LayoutError> {
         let layout = self.layout();
-        if elements % layout.block_size != 0 {
+        if !elements.is_multiple_of(layout.block_size) {
             return Err(LayoutError::BlockAlignment {
                 ty: self,
                 elements: elements as u64,
@@ -291,13 +298,13 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
     let (be, bb) = ty.block();
     match ty {
         GgmlType::F32 => {
-            for (o, c) in out.iter_mut().zip(src.chunks_exact(4)) {
-                *o = f32::from_le_bytes(c.try_into().unwrap());
+            for (o, c) in out.iter_mut().zip(src.as_chunks::<4>().0) {
+                *o = f32::from_le_bytes(*c);
             }
         }
         GgmlType::F16 => {
-            for (o, c) in out.iter_mut().zip(src.chunks_exact(2)) {
-                *o = f16::from_le_bytes(c.try_into().unwrap()).to_f32();
+            for (o, c) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+                *o = f16::from_le_bytes(*c).to_f32();
             }
         }
         GgmlType::Q8_0 => {
@@ -366,6 +373,25 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
                 }
             }
         }
+        GgmlType::Iq4Xs => {
+            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
+                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+                let scales_h = u16::from_le_bytes([b[2], b[3]]);
+                let scales_l = &b[4..8];
+                let qs = &b[8..136];
+                for ib in 0..8 {
+                    let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32
+                        | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+                    let dl = d * (ls - 32) as f32;
+                    for j in 0..16 {
+                        y[ib * 32 + j] =
+                            dl * KVALUES_IQ4NL[(qs[ib * 16 + j] & 0xF) as usize] as f32;
+                        y[ib * 32 + 16 + j] =
+                            dl * KVALUES_IQ4NL[(qs[ib * 16 + j] >> 4) as usize] as f32;
+                    }
+                }
+            }
+        }
         GgmlType::Iq2Xxs => {
             for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
                 iq2xxs_block(b, y);
@@ -419,8 +445,8 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
             }
         }
         GgmlType::Bf16 => {
-            for (o, c) in out.iter_mut().zip(src.chunks_exact(2)) {
-                *o = f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16);
+            for (o, c) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+                *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
             }
         }
         GgmlType::Q4K => {
@@ -597,6 +623,8 @@ fn iq2xs_block(b: &[u8], y: &mut [f32]) {
     }
 }
 
+/// IQ4_XS: f16 `d`, u16 high scale bits, 4 low-scale bytes, then 128 nibble bytes
+/// (256 values over eight 32-value sub-blocks, each with a 6-bit biased scale).
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,7 +776,7 @@ mod tests {
         // IQ4_NL
         let mut iq4 = [0u8; 18];
         iq4[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
-        iq4[2] = (8 << 4) | 0; // val[0]=-127, val[16]=1
+        iq4[2] = 8 << 4; // val[0]=-127, val[16]=1
         let iq4_out = dequant_to_vec(GgmlType::Iq4Nl, &iq4, 32).unwrap();
         assert_eq!(iq4_out[0], -127.0);
         assert_eq!(iq4_out[16], 1.0);
@@ -770,6 +798,21 @@ mod tests {
         assert_eq!(out[16], 1.5); // value16 low nibble 1, m added
         assert_eq!(GgmlType::from_u32(7).unwrap(), GgmlType::Q5_1);
         assert_eq!(GgmlType::Q5_1.block(), (32, 24));
+    }
+
+    #[test]
+    fn iq4_xs_dequant() {
+        // block_iq4_xs: f16 d, u16 scales_h, 4 bytes scales_l, 128 bytes qs.
+        let mut b = [0u8; 136];
+        b[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        b[2..4].copy_from_slice(&1u16.to_le_bytes()); // ib 0 high scale bits = 1
+        b[4] = 0x2; // ib 0 low scale nibble = 2 => ls = 18, dl = -14
+        b[8] = (11 << 4) | 8; // element 0 -> kvalues[8] = 1, element 16 -> kvalues[11] = 38
+        let out = dequant_to_vec(GgmlType::Iq4Xs, &b, 256).unwrap();
+        assert_eq!(out[0], -14.0);
+        assert_eq!(out[16], -14.0 * 38.0);
+        assert_eq!(GgmlType::from_u32(23).unwrap(), GgmlType::Iq4Xs);
+        assert_eq!(GgmlType::Iq4Xs.block(), (256, 136));
     }
 
     #[test]
@@ -842,6 +885,22 @@ mod tests {
             iq2xs_out[0],
             0.125 * (IQ2XS_GRID[0].to_le_bytes()[0]) as f32
         );
+    }
+
+    #[test]
+    fn iq4_xs_dequant_scales() {
+        assert_eq!(GgmlType::from_u32(23).unwrap(), GgmlType::Iq4Xs);
+        assert_eq!(GgmlType::Iq4Xs.block(), (256, 136));
+
+        let mut block = [0u8; 136];
+        block[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        block[4] = 2; // sub-block 0 low scale = 2 -> dl = (2 - 32) = -30
+        block[8] = 0x10; // element 0 low nibble 0 -> -127, element 16 high nibble 1 -> -104
+        let out = dequant_to_vec(GgmlType::Iq4Xs, &block, 256).unwrap();
+        assert_eq!(out[0], -30.0 * -127.0);
+        assert_eq!(out[16], -30.0 * -104.0);
+        // sub-block 1 has a zero scale -> dl = -32, and a zero nibble -> -127
+        assert_eq!(out[32], -32.0 * -127.0);
     }
 
     #[test]

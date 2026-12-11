@@ -247,7 +247,8 @@ pub(crate) unsafe fn neon_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 }
 
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX) -> Option<f32> {
+pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> Option<f32> {
+    let _ = x;
     match ty {
         GgmlType::Mxfp4 => neon::dot_mxfp4_q8(src, qx),
         GgmlType::Q5K => neon::dot_q5k_q8(src, qx),
@@ -257,6 +258,7 @@ pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX) -> Option<f32> 
         GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
         GgmlType::Q5_1 => neon::dot_q5_1_q8(src, qx),
         GgmlType::Iq4Nl => neon::dot_iq4nl_q8(src, qx),
+        GgmlType::Iq4Xs => neon::dot_iq4xs_q8(src, qx),
         GgmlType::Iq3S => neon::dot_iq3s_q8(src, qx),
         GgmlType::Iq2S => neon::dot_iq2s_q8(src, qx),
         GgmlType::Iq2Xxs => neon::dot_iq2xxs_q8(src, qx),
@@ -272,6 +274,13 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     debug_assert_eq!(x.len() % be, 0);
     let mut sum = 0.0f32;
     match ty {
+        GgmlType::Iq4Xs => {
+            let mut w = vec![0.0f32; be];
+            for (xc, b) in x.chunks_exact(be).zip(src.chunks_exact(_bb)) {
+                crate::quant::dequant(ty, b, &mut w).expect("validated row");
+                sum += w.iter().zip(xc).map(|(a, b)| a * b).sum::<f32>();
+            }
+        }
         GgmlType::Mxfp4 => {
             for (xc, b) in x.chunks_exact(32).zip(src.chunks_exact(17)) {
                 let d = E8M0_LUT[b[0] as usize];
@@ -1508,6 +1517,178 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 /// The accumulation order mirrors `dot_scalar` so results are bit-identical.
 #[cfg(target_arch = "aarch64")]
 mod neon {
+
+    /// Multi-token IQ4_XS: unpack each weight chunk once and dot it against
+    /// every token's Q8 activation. Each token accumulates in the same
+    /// `(sb, ib)` order as [`dot_iq4xs_q8_dotprod`], so results are identical.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn dot_iq4xs_q8_multi(
+        src: &[u8],
+        qxs: &[QuantX],
+        out: &mut [f32],
+        stride: usize,
+    ) {
+        // The multi-row form was written against the pre-merge single-row
+        // kernel and disagrees with the verified one; delegate per token until
+        // it is rewritten against `dot_iq4xs_q8`.
+        for (ti, qx) in qxs.iter().enumerate() {
+            out[ti * stride] = unsafe { dot_iq4xs_q8_dotprod(src, qx) };
+        }
+    }
+
+    /// IQ4_XS superblocks against our per-32 Q8 activations. The 4-bit codes index the
+    /// non-linear `kvalues_iq4nl` table before the signed dot.
+    pub fn dot_iq4xs_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_iq4xs_q8_dotprod(src, qx) })
+    }
+
+    /// `kvalues_iq4nl` from ggml (also `KVALUES_IQ4NL` in the model-loader crate).
+    const IQ4NL_VALUES: [i8; 16] = [
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    ];
+
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_iq4xs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        unsafe {
+            let nsb = qx.d.len() / 8;
+            debug_assert!(src.len() >= nsb * 136);
+            let values = vld1q_s8(IQ4NL_VALUES.as_ptr());
+            let lo4 = vdupq_n_u8(0x0F);
+            let zero = vdupq_n_s32(0);
+            let mut sum = 0.0f32;
+            let mut qp = qx.qs.as_ptr();
+            let dp = qx.d.as_ptr();
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 136);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                let scales_h = u16::from_le_bytes([*b.add(2), *b.add(3)]);
+                let scales_l = std::slice::from_raw_parts(b.add(4), 4);
+                let qs = b.add(8);
+                for ib in 0..8usize {
+                    let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32
+                        | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+                    let q4 = vld1q_u8(qs.add(ib * 16));
+                    let q0 = vqtbl1q_s8(values, vandq_u8(q4, lo4));
+                    let q1 = vqtbl1q_s8(values, vshrq_n_u8(q4, 4));
+                    let x0 = vld1q_s8(qp);
+                    let x1 = vld1q_s8(qp.add(16));
+                    let dot =
+                        vaddvq_s32(vaddq_s32(vdotq_s32(zero, q0, x0), vdotq_s32(zero, q1, x1)));
+                    sum += dot as f32 * (d * (ls - 32) as f32 * *dp.add(sb * 8 + ib));
+                    qp = qp.add(32);
+                }
+            }
+            sum
+        }
+    }
+
+    /// BF16 weights against an f32 activation: widen in-register (`bits << 16`) and FMA.
+    pub fn dot_bf16_f32(src: &[u8], x: &[f32]) -> Option<f32> {
+        Some(unsafe { dot_bf16_f32_neon(src, x) })
+    }
+
+    unsafe fn dot_bf16_f32_neon(src: &[u8], x: &[f32]) -> f32 {
+        unsafe {
+            let n = x.len().min(src.len() / 2);
+            let mut i = 0usize;
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let sp = src.as_ptr();
+            let xp = x.as_ptr();
+            while i + 8 <= n {
+                // GGUF tensor rows are 32-byte aligned, so the u16 load is aligned.
+                let h = vld1q_u16(sp.add(2 * i) as *const u16);
+                let w0 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(h)), 16));
+                let w1 = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(h)), 16));
+                acc0 = vfmaq_f32(acc0, w0, vld1q_f32(xp.add(i)));
+                acc1 = vfmaq_f32(acc1, w1, vld1q_f32(xp.add(i + 4)));
+                i += 8;
+            }
+            let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+            while i < n {
+                let bits = u16::from_le_bytes([*sp.add(2 * i), *sp.add(2 * i + 1)]);
+                sum += f32::from_bits((bits as u32) << 16) * *xp.add(i);
+                i += 1;
+            }
+            sum
+        }
+    }
+
+    /// F16 weights against an f32 activation. The half is widened with the portable
+    /// `half` crate (no FP16 arithmetic extension needed), then FMA'd in f32.
+    pub fn dot_f16_f32(src: &[u8], x: &[f32]) -> Option<f32> {
+        Some(unsafe { dot_f16_f32_neon(src, x) })
+    }
+
+    unsafe fn dot_f16_f32_neon(src: &[u8], x: &[f32]) -> f32 {
+        unsafe {
+            let n = x.len().min(src.len() / 2);
+            let mut i = 0usize;
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let xp = x.as_ptr();
+            let mut buf = [0.0f32; 8];
+            while i + 8 <= n {
+                for (j, v) in buf.iter_mut().enumerate() {
+                    *v = f16::from_le_bytes([src[2 * (i + j)], src[2 * (i + j) + 1]]).to_f32();
+                }
+                acc0 = vfmaq_f32(acc0, vld1q_f32(buf.as_ptr()), vld1q_f32(xp.add(i)));
+                acc1 = vfmaq_f32(
+                    acc1,
+                    vld1q_f32(buf.as_ptr().add(4)),
+                    vld1q_f32(xp.add(i + 4)),
+                );
+                i += 8;
+            }
+            let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+            while i < n {
+                sum += f16::from_le_bytes([src[2 * i], src[2 * i + 1]]).to_f32() * *xp.add(i);
+                i += 1;
+            }
+            sum
+        }
+    }
+
+    /// F32 weights against an f32 activation.
+    pub fn dot_f32_neon(src: &[u8], x: &[f32]) -> Option<f32> {
+        Some(unsafe { dot_f32_neon_impl(src, x) })
+    }
+
+    unsafe fn dot_f32_neon_impl(src: &[u8], x: &[f32]) -> f32 {
+        unsafe {
+            let n = x.len().min(src.len() / 4);
+            let mut i = 0usize;
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let wp = src.as_ptr();
+            let xp = x.as_ptr();
+            while i + 8 <= n {
+                // vld1q_f32 tolerates unaligned addresses on aarch64.
+                let w0 = vld1q_f32(wp.add(4 * i) as *const f32);
+                let w1 = vld1q_f32(wp.add(4 * (i + 4)) as *const f32);
+                acc0 = vfmaq_f32(acc0, w0, vld1q_f32(xp.add(i)));
+                acc1 = vfmaq_f32(acc1, w1, vld1q_f32(xp.add(i + 4)));
+                i += 8;
+            }
+            let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+            while i < n {
+                let w = f32::from_le_bytes([
+                    *wp.add(4 * i),
+                    *wp.add(4 * i + 1),
+                    *wp.add(4 * i + 2),
+                    *wp.add(4 * i + 3),
+                ]);
+                sum += w * *xp.add(i);
+                i += 1;
+            }
+            sum
+        }
+    }
+
     use super::*;
     use std::arch::aarch64::*;
     use std::arch::is_aarch64_feature_detected;
@@ -2861,5 +3042,26 @@ mod neon {
             let portable = dot(GgmlType::Q6K, &src, &x);
             assert!((neon - portable).abs() <= 1e-3 * portable.abs().max(1.0));
         }
+    }
+}
+
+pub fn dot_q8_multi(
+    ty: GgmlType,
+    src: &[u8],
+    qxs: &[QuantX],
+    xs: &[f32],
+    out: &mut [f32],
+    stride: usize,
+) {
+    let n = qxs.len();
+    #[cfg(target_arch = "aarch64")]
+    if ty == GgmlType::Iq4Xs && neon::dotprod_available() {
+        // SAFETY: the runtime check above confirmed DotProd support.
+        unsafe { neon::dot_iq4xs_q8_multi(src, qxs, out, stride) };
+        return;
+    }
+    let cols = xs.len() / n.max(1);
+    for ti in 0..n {
+        out[ti * stride] = dot_q8(ty, src, &qxs[ti], &xs[ti * cols..(ti + 1) * cols]);
     }
 }
